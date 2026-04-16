@@ -1,6 +1,6 @@
-# WinCleaner
+# WinCleaner — Windows 垃圾清理工具
 
-Windows 磁盘清理工具，无需安装，双击即用。
+一键清理 Windows 系统垃圾，释放磁盘空间，无需安装，双击即用。
 
 ## 功能
 
