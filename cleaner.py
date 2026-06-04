@@ -32,6 +32,8 @@ SYS_TARGETS = [
     {"key": "event_logs",   "label": "系统日志",           "desc": r"C:\Windows\Logs",              "paths": [r"C:\Windows\Logs"],                                            "safe": True},
     {"key": "recycle_bin",  "label": "回收站",             "desc": "所有驱动器",                    "paths": [],                    "special": "recycle_bin",                 "safe": True},
     {"key": "windows_old",  "label": "Windows.old",        "desc": "旧系统残留（不可恢复）",        "paths": [r"C:\Windows.old"],                                             "safe": False},
+    {"key": "win_upgrade",  "label": "Windows 升级残留",   "desc": r"$WINDOWS.~BT / ~WS",           "paths": [r"C:\$WINDOWS.~BT", r"C:\$Windows.~WS"],                        "safe": False},
+    {"key": "winre_agent",  "label": "$WinREAgent（需管理员）", "desc": "更新恢复残留 / 需提权",     "paths": [r"C:\$WinREAgent"],                                             "safe": False},
 ]
 
 # ── 应用缓存目标 ──────────────────────────────────────────────
@@ -69,7 +71,10 @@ APP_TARGETS = [
         os.path.join(APPDATA, r"Code\GPUCache"),
         os.path.join(APPDATA, r"Code\Code Cache"),
     ], "safe": True},
-    {"key": "npm",       "label": "npm 缓存",          "paths": [os.path.join(APPDATA, r"npm-cache")], "safe": True},
+    {"key": "npm",       "label": "npm 缓存",          "paths": [
+        os.path.join(LAPPDATA, r"npm-cache"),
+        os.path.join(APPDATA,  r"npm-cache"),
+    ], "safe": True},
     {"key": "pip",       "label": "pip 缓存",          "paths": [os.path.join(LAPPDATA, r"pip\Cache")], "safe": True},
     {"key": "steam",     "label": "Steam 下载缓存",    "paths": [
         r"C:\Program Files (x86)\Steam\appcache",
@@ -98,6 +103,15 @@ APP_TARGETS = [
         os.path.join(APPDATA, r"Claude\claude-code-sessions"),
         os.path.join(APPDATA, r"Claude\local-agent-mode-sessions"),
     ], "safe": False},
+    {"key": "rust_target", "label": "Rust 编译产物 target/", "paths": [], "special": "rust_target", "safe": True},
+    {"key": "cargo_registry", "label": "Cargo 注册表缓存", "paths": [
+        os.path.join(HOME, r".cargo\registry\cache"),
+        os.path.join(HOME, r".cargo\registry\src"),
+    ], "safe": True},
+    {"key": "rustup_tmp",  "label": "rustup 临时/下载",  "paths": [
+        os.path.join(HOME, r".rustup\tmp"),
+        os.path.join(HOME, r".rustup\downloads"),
+    ], "safe": True},
     {"key": "residual",  "label": "软件残余目录",       "paths": [], "special": "residual", "safe": False},
 ]
 
@@ -115,6 +129,47 @@ RESIDUAL_DIRS = [
         "Common Files\\Adobe", "Common Files\\microsoft shared",
     ]
 ]
+
+
+# ── 开发构建产物 ──────────────────────────────────────────────
+# Rust 的 target/ 目录（与 Cargo.toml 同级，纯编译缓存，删除后 cargo build 重建）。
+# 项目可能散落在各处，因此用有界遍历从常见开发根目录里发现它们。
+DEV_SCAN_ROOTS = [HOME] + [f"{d}:\\" for d in "DEFG" if os.path.exists(f"{d}:\\")]
+
+# 遍历时跳过的目录（小写匹配）：系统目录、缓存巨坑、以及 target 自身。
+_DEV_SKIP = {
+    "appdata", "windows", "windows.old", "$recycle.bin",
+    "system volume information", "$winreagent", "$windows.~bt",
+    "$windows.~ws", "recovery", "msocache", "programdata",
+    "program files", "program files (x86)", "node_modules",
+    ".git", ".rustup", ".cargo",
+}
+
+
+def find_rust_targets(roots=None, max_depth=6) -> list:
+    """发现所有 Rust target/ 目录（其父目录含 Cargo.toml）。
+
+    有界遍历：限制深度 + 跳过系统/缓存巨坑，避免全盘扫描卡死。
+    """
+    roots = roots or DEV_SCAN_ROOTS
+    found, seen = [], set()
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        base_depth = root.rstrip("\\").count("\\")
+        for dirpath, dirs, files in os.walk(root):
+            depth = dirpath.rstrip("\\").count("\\") - base_depth
+            if depth >= max_depth:
+                dirs[:] = []
+                continue
+            dirs[:] = [d for d in dirs if d.lower() not in _DEV_SKIP]
+            if "Cargo.toml" in files and "target" in dirs:
+                tgt = os.path.join(dirpath, "target")
+                if tgt not in seen:
+                    seen.add(tgt)
+                    found.append(tgt)
+                dirs.remove("target")  # 不再深入 target 自身
+    return found
 
 
 # ── 工具函数 ──────────────────────────────────────────────────
@@ -158,6 +213,11 @@ def scan_target(t: dict) -> int:
             if Path(d).exists():
                 total += get_dir_size(d)
         return total
+
+    if t.get("special") == "rust_target":
+        targets = find_rust_targets()
+        t["_found"] = targets  # 缓存给清理阶段复用，避免二次遍历
+        return sum(get_dir_size(p) for p in targets)
 
     pattern_dir = t.get("pattern_dir")
     pattern     = t.get("pattern")
@@ -229,6 +289,16 @@ def clean_target(t: dict, log_fn=None) -> int:
                 if log_fn:
                     log_fn(f"  清理: {d}")
                 freed += delete_contents(d, log_fn)
+        return freed
+
+    if t.get("special") == "rust_target":
+        freed = 0
+        targets = t.get("_found") or find_rust_targets()
+        for p in targets:
+            if Path(p).exists():
+                if log_fn:
+                    log_fn(f"  清理: {p}")
+                freed += delete_contents(p, log_fn)
         return freed
 
     pattern_dir = t.get("pattern_dir")
